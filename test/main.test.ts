@@ -10,6 +10,7 @@ import * as logs from '../src/logger';
 import {
   addCommonOptionsRecursively,
   isMainModule,
+  runStartupDbMigrations,
   setupEnvFilesFromArgv,
   shouldSkipDefaultConfigLoading,
   shutdownGracefully,
@@ -166,6 +167,88 @@ describe('CLI startup', () => {
     expect(isMainModule(url, undefined)).toBe(false);
     fs.unlinkSync(module);
     expect(isMainModule(url, bin)).toBe(false);
+  });
+});
+
+describe('CLI database migrations', () => {
+  async function parse(args: string[], defaultWrite?: boolean) {
+    const program = new Command().name('promptfoo').exitOverride();
+    let actionCommand: Command | undefined;
+    const registerEval = (parent: Command) =>
+      parent
+        .command('eval')
+        .allowExcessArguments(true)
+        .option('--description <description>')
+        .option('--no-write', 'Do not write results to promptfoo directory', defaultWrite)
+        .action((_opts, command: Command) => {
+          actionCommand = command;
+        });
+    registerEval(program);
+    registerEval(program.command('redteam'));
+    await program.parseAsync(['node', 'promptfoo', ...args], { from: 'node' });
+    if (!actionCommand) {
+      throw new Error('Expected an eval action');
+    }
+    return { program, actionCommand };
+  }
+
+  const missingBinding = () =>
+    Object.assign(new Error("Cannot find module '@libsql/linux-x64-gnu'"), {
+      code: 'MODULE_NOT_FOUND',
+    });
+
+  it('runs migrations normally', async () => {
+    const { program, actionCommand } = await parse(['eval', '--no-write']);
+    const migrate = vi.fn().mockResolvedValue(undefined);
+    await runStartupDbMigrations(program, actionCommand, migrate);
+    expect(migrate).toHaveBeenCalledOnce();
+  });
+
+  it('skips a missing libsql binding for an explicit top-level eval --no-write', async () => {
+    const { program, actionCommand } = await parse(['eval', '--no-write']);
+    const migrate = vi.fn().mockRejectedValue(missingBinding());
+    await expect(runStartupDbMigrations(program, actionCommand, migrate)).resolves.toBeUndefined();
+    expect(migrate).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['eval without --no-write', ['eval']],
+    ['--no-write consumed as another option value', ['eval', '--description', '--no-write']],
+    ['--no-write after the option separator', ['eval', '--', '--no-write']],
+    ['redteam eval --no-write', ['redteam', 'eval', '--no-write']],
+  ])('propagates a missing binding for %s', async (_label, args) => {
+    const { program, actionCommand } = await parse(args);
+    const error = missingBinding();
+    const migrate = vi.fn().mockRejectedValue(error);
+    await expect(runStartupDbMigrations(program, actionCommand, migrate)).rejects.toBe(error);
+    expect(migrate).toHaveBeenCalledOnce();
+  });
+
+  it('propagates a missing binding when --no-write comes from the config default', async () => {
+    const { program, actionCommand } = await parse(['eval'], false);
+    const error = missingBinding();
+    const migrate = vi.fn().mockRejectedValue(error);
+    await expect(runStartupDbMigrations(program, actionCommand, migrate)).rejects.toBe(error);
+  });
+
+  it.each([
+    ['an unrelated error', new Error('migration failed')],
+    [
+      'an unrelated missing module',
+      Object.assign(new Error("Cannot find module '@libsql/client'"), {
+        code: 'MODULE_NOT_FOUND',
+      }),
+    ],
+    [
+      'a non-module error mentioning a binding',
+      Object.assign(new Error("Cannot find module '@libsql/linux-x64-gnu'"), {
+        code: 'EACCES',
+      }),
+    ],
+  ])('propagates %s even for an explicit top-level eval --no-write', async (_label, error) => {
+    const { program, actionCommand } = await parse(['eval', '--no-write']);
+    const migrate = vi.fn().mockRejectedValue(error);
+    await expect(runStartupDbMigrations(program, actionCommand, migrate)).rejects.toBe(error);
   });
 });
 

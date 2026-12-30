@@ -6,10 +6,12 @@ import { getGlobalDispatcher } from 'undici';
 import { requestsStructuredCodeScanOutput } from './codeScan/util/structuredOutputDetect';
 import { closeDbIfOpen } from './database/index';
 import logger, { closeLogger, setLogLevel } from './logger';
+import { runDbMigrations } from './migrate';
 import { providerRegistry } from './providers/providerRegistry';
 import telemetry from './telemetry';
 import { clearAgentCache } from './util/fetch/index';
 import { setupEnv } from './util/index';
+import { getLibsqlBindingTarget } from './util/libsqlBindingErrors';
 import type { Command } from 'commander';
 
 // Tracks the last env path loaded to prevent double-loading.
@@ -128,6 +130,36 @@ export function shouldSkipDefaultConfigLoading(argv: string[] = process.argv.sli
   }
 
   return false;
+}
+
+function isExplicitTopLevelEvalNoWrite(program: Command, actionCommand: Command): boolean {
+  return (
+    actionCommand.parent === program &&
+    actionCommand.name() === 'eval' &&
+    actionCommand.getOptionValueSource('write') === 'cli' &&
+    actionCommand.opts().write === false
+  );
+}
+
+export async function runStartupDbMigrations(
+  program: Command,
+  actionCommand: Command,
+  migrate: () => Promise<void> = () => runDbMigrations({ suppressBindingErrorLogging: true }),
+): Promise<void> {
+  try {
+    await migrate();
+  } catch (error) {
+    if (
+      getLibsqlBindingTarget(error) !== undefined &&
+      isExplicitTopLevelEvalNoWrite(program, actionCommand)
+    ) {
+      logger.debug(
+        'Skipping database migrations for explicit --no-write evaluation because the libsql platform binding is missing',
+      );
+      return;
+    }
+    throw error;
+  }
 }
 
 export function isMainModule(importMetaUrl: string, processArgv1: string | undefined): boolean {

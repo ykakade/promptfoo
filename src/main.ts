@@ -32,6 +32,7 @@ import logger, { initializeRunLogging } from './logger';
 import {
   addCommonOptionsRecursively,
   isMainModule,
+  runStartupDbMigrations,
   setupEnvFilesFromArgv,
   shouldSkipDefaultConfigLoading,
   shutdownGracefully,
@@ -61,7 +62,11 @@ async function main() {
   }
 
   await checkForUpdates();
-  await runDbMigrations({ suppressBindingErrorLogging: true });
+  // Only defer migrations when Commander needs to distinguish the flag from an option value.
+  const deferMigrations = argv.includes('--no-write');
+  if (!deferMigrations) {
+    await runDbMigrations({ suppressBindingErrorLogging: true });
+  }
 
   const skipDefaultConfigLoading = shouldSkipDefaultConfigLoading(argv);
   const { defaultConfig, defaultConfigPath } = skipDefaultConfigLoading
@@ -122,6 +127,10 @@ async function main() {
   redteamPluginsCommand(redteamBaseCommand);
   // Add common options to all commands recursively
   addCommonOptionsRecursively(program);
+
+  if (deferMigrations) {
+    program.hook('preAction', (root, action) => runStartupDbMigrations(root, action));
+  }
 
   program.hook('postAction', async () => {
     printErrorInformation(cliState.errorLogFile, cliState.debugLogFile);
